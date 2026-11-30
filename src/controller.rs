@@ -265,13 +265,29 @@ async fn reconcile(resource_sync: Arc<ResourceSync>, ctx: Arc<Context>) -> Resul
         .ok_or(Error::NameRequired)?;
     let parent_api = resource_sync.api(ctx.client.clone());
 
-    let result = reconcile_helper(
+    let mut result = reconcile_helper(
         Arc::clone(&resource_sync),
         Arc::clone(&ctx),
         &name,
         &parent_api,
     )
     .await;
+
+    // A transport error means no response came back, e.g. a pooled connection that stopped
+    // answering. hyper doesn't return that connection to the pool, so retry once on another one
+    // before reporting the sync as failing.
+    if let Err(err) = &result {
+        if is_transport_error(err) {
+            warn!(?name, error = %err, "retrying reconcile after transport error");
+            result = reconcile_helper(
+                Arc::clone(&resource_sync),
+                Arc::clone(&ctx),
+                &name,
+                &parent_api,
+            )
+            .await;
+        }
+    }
 
     // An active sync without our finalizer is still initializing; leave status untouched.
     if !resource_sync.has_been_deleted() && !resource_sync.has_target_finalizer() {
@@ -437,6 +453,16 @@ fn sync_failing_transition_time(status: &Option<ResourceSyncStatus>, new_status:
         .unwrap_or(now)
 }
 
+// Service and hyper errors carry no API server response, so the request may never have arrived.
+fn is_transport_error(error: &Error) -> bool {
+    match error {
+        Error::KubeError(error) | Error::ResourceNotFoundError(_, _, error) => {
+            matches!(error, kube::Error::Service(_) | kube::Error::HyperError(_))
+        }
+        _ => false,
+    }
+}
+
 // TODO: Exponential Backoff using DefaultBackoff for watcher
 fn error_policy(resource_sync: Arc<ResourceSync>, error: &Error, _ctx: Arc<Context>) -> Action {
     let name = resource_sync.name_any();
@@ -541,17 +567,18 @@ pub fn resource_sync_predicate(obj: &ResourceSync) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
+        is_transport_error, reconcile_status, sync_failing_transition_time,
+        RESOURCE_SYNC_FAILING_CONDITION, RESOURCE_SYNC_SUCCEEDED_REASON,
+    };
+    use super::{
         reconcile, reconcile_deleted_resource, reconcile_helper, reconcile_normally,
         reconcile_with_metrics, resource_sync_predicate, Context, ControllerMetrics,
         RemoteWatcherManager,
     };
-    use super::{
-        reconcile_status, sync_failing_transition_time, RESOURCE_SYNC_FAILING_CONDITION,
-        RESOURCE_SYNC_SUCCEEDED_REASON,
-    };
     use crate::resources::{ResourceSync, ResourceSyncStatus};
     use crate::test_support::{
-        api_error, discovery_response, resource_sync as sync_fixture, response, MockApi,
+        api_error, discovery_response, resource_sync as sync_fixture, response, transport_error,
+        MockApi, TRANSPORT_ERROR_MESSAGE,
     };
     use crate::FINALIZER;
     use crate::{Error, Result};
@@ -862,6 +889,102 @@ mod tests {
         assert_eq!(condition.message, "Sync succeeded");
         assert_eq!(condition.observed_generation, Some(7));
         assert_ne!(condition.last_transition_time, *EPOCH);
+    }
+
+    #[tokio::test]
+    async fn transport_error_is_retried_without_writing_failing_status() {
+        let mut sync = sync_fixture();
+        sync.metadata.finalizers = Some(vec![FINALIZER.into()]);
+        let source = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "source-config"}, "data": {"key": "value"}});
+        let mock = MockApi::new(vec![
+            discovery_response("ConfigMap", "configmaps", true),
+            discovery_response("ConfigMap", "configmaps", true),
+            transport_error(),
+            discovery_response("ConfigMap", "configmaps", true),
+            discovery_response("ConfigMap", "configmaps", true),
+            response(200, source.clone()),
+            response(200, source),
+            response(200, json!(sync)),
+            response(200, json!(sync)),
+        ]);
+        let ctx = context(mock.client.clone());
+        let _cancelled =
+            crate::remote_watcher_manager::tests::park_watchers(&ctx.remote_watcher_manager, &sync)
+                .await;
+        let result = reconcile(Arc::new(sync), Arc::clone(&ctx)).await;
+        stop_watches(&ctx).await;
+        assert_eq!(result.expect("retry succeeds"), Action::await_change());
+        let requests = mock.finish(&[
+            ("GET", "/api/v1"),
+            ("GET", "/api/v1"),
+            ("GET", SOURCE_PATH),
+            ("GET", "/api/v1"),
+            ("GET", "/api/v1"),
+            ("GET", SOURCE_PATH),
+            ("PATCH", TARGET_PATH),
+            ("GET", STATUS_PATH),
+            ("PATCH", STATUS_PATH),
+        ]);
+        let condition = &requests[8].body()["status"]["conditions"][0];
+        assert_eq!(condition["status"], "False");
+        assert_eq!(condition["reason"], RESOURCE_SYNC_SUCCEEDED_REASON);
+    }
+
+    #[tokio::test]
+    async fn repeated_transport_errors_are_written_to_status() {
+        let mut sync = sync_fixture();
+        sync.metadata.finalizers = Some(vec![FINALIZER.into()]);
+        let mock = MockApi::new(vec![
+            discovery_response("ConfigMap", "configmaps", true),
+            discovery_response("ConfigMap", "configmaps", true),
+            transport_error(),
+            discovery_response("ConfigMap", "configmaps", true),
+            discovery_response("ConfigMap", "configmaps", true),
+            transport_error(),
+            response(200, json!(sync)),
+            response(200, json!(sync)),
+        ]);
+        let error = reconcile(Arc::new(sync), context(mock.client.clone()))
+            .await
+            .expect_err("both attempts time out");
+        let message = error.to_string();
+        assert!(matches!(
+            error,
+            Error::ResourceNotFoundError(name, _, kube::Error::Service(_)) if name == "source-config"
+        ));
+        assert!(message.contains(TRANSPORT_ERROR_MESSAGE));
+        let requests = mock.finish(&[
+            ("GET", "/api/v1"),
+            ("GET", "/api/v1"),
+            ("GET", SOURCE_PATH),
+            ("GET", "/api/v1"),
+            ("GET", "/api/v1"),
+            ("GET", SOURCE_PATH),
+            ("GET", STATUS_PATH),
+            ("PATCH", STATUS_PATH),
+        ]);
+        let condition = &requests[7].body()["status"]["conditions"][0];
+        assert_eq!(condition["status"], "True");
+        assert_eq!(condition["message"], message);
+    }
+
+    #[rstest]
+    #[case::service(Error::KubeError(kube::Error::Service("timeout".into())), true)]
+    #[case::source_service(
+        Error::ResourceNotFoundError("source-config".into(), "ConfigMap".into(), kube::Error::Service("timeout".into())),
+        true
+    )]
+    #[case::other_kube_error(Error::KubeError(kube::Error::LinesCodecMaxLineLengthExceeded), false)]
+    #[case::other_source_error(
+        Error::ResourceNotFoundError("source-config".into(), "ConfigMap".into(), kube::Error::LinesCodecMaxLineLengthExceeded),
+        false
+    )]
+    #[case::not_kube(Error::NameRequired, false)]
+    fn only_service_and_hyper_errors_are_transport_errors(
+        #[case] error: Error,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(is_transport_error(&error), expected);
     }
 
     #[rstest]
