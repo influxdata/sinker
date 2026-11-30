@@ -115,11 +115,15 @@ mod test_support {
                             .lock()
                             .expect("request lock poisoned")
                             .push(Request::from_parts(parts, body));
-                        responses
+                        let response = responses
                             .lock()
                             .expect("response lock poisoned")
                             .pop_front()
-                            .ok_or_else(|| kube::Error::Service("unexpected API request".into()))
+                            .ok_or_else(|| kube::Error::Service("unexpected API request".into()))?;
+                        if response.headers().contains_key(TRANSPORT_ERROR_HEADER) {
+                            return Err(kube::Error::Service(TRANSPORT_ERROR_MESSAGE.into()));
+                        }
+                        Ok(response)
                     }
                 }
             });
@@ -154,6 +158,17 @@ mod test_support {
             .body(Body::from(
                 serde_json::to_vec(&body).expect("serialize response"),
             ))
+            .expect("build response")
+    }
+
+    const TRANSPORT_ERROR_HEADER: &str = "x-mock-transport-error";
+    pub const TRANSPORT_ERROR_MESSAGE: &str = "response headers timeout after 9s";
+
+    /// Scripts a request that gets no response, as a client-side timeout would.
+    pub fn transport_error() -> Response<Body> {
+        Response::builder()
+            .header(TRANSPORT_ERROR_HEADER, "true")
+            .body(Body::empty())
             .expect("build response")
     }
 
